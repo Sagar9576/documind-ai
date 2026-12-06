@@ -86,6 +86,91 @@ def build_rag_messages(
     return messages
 
 
+class GeminiLLMProvider(BaseLLMProvider):
+    """Google Gemini API provider using native REST generateContent (zero extra deps)."""
+
+    provider_name = "gemini"
+    is_mock = False
+
+    def __init__(self, api_key: str, model: str, temperature: float, max_tokens: int) -> None:
+        self.api_key = api_key
+        self.model_name = model or "gemini-2.5-flash"
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+
+    def _call_model(
+        self,
+        model_id: str,
+        system_instruction: str,
+        contents: List[Dict],
+    ) -> str:
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_id}:generateContent"
+        )
+        payload = {
+            "system_instruction": {"parts": [{"text": system_instruction}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.max_tokens,
+            },
+        }
+        with httpx.Client(timeout=45.0) as client:
+            resp = client.post(
+                url,
+                headers={
+                    "x-goog-api-key": self.api_key,
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            if not candidates:
+                raise LLMProviderError("Gemini returned no response candidates.")
+            parts = candidates[0].get("content", {}).get("parts") or []
+            text = "".join(p.get("text", "") for p in parts).strip()
+            if not text:
+                raise LLMProviderError("Gemini returned an empty answer.")
+            return text
+
+    def generate_answer(
+        self,
+        question: str,
+        context_chunks: List[RetrievedChunk],
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+    ) -> LLMGenerationResult:
+        messages = build_rag_messages(question, context_chunks, conversation_history)
+        system_instruction = messages[0]["content"]
+        contents: List[Dict] = []
+        for m in messages[1:]:
+            gemini_role = "model" if m["role"] == "assistant" else "user"
+            contents.append({"role": gemini_role, "parts": [{"text": m["content"]}]})
+
+        models_to_try = [self.model_name]
+        for fallback_model in ("gemini-2.5-flash", "gemini-2.0-flash"):
+            if fallback_model not in models_to_try:
+                models_to_try.append(fallback_model)
+
+        last_exc: Optional[Exception] = None
+        for model_id in models_to_try:
+            try:
+                text = self._call_model(model_id, system_instruction, contents)
+                return LLMGenerationResult(
+                    answer=text,
+                    provider=self.provider_name,
+                    model=model_id,
+                    is_mock=False,
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Gemini model '%s' failed: %s", model_id, exc)
+
+        raise LLMProviderError(f"Google Gemini API error: {last_exc}") from last_exc
+
+
 class GroqLLMProvider(BaseLLMProvider):
     provider_name = "groq"
     is_mock = False
@@ -354,7 +439,7 @@ class MockDevLLMProvider(BaseLLMProvider):
         lines.extend(
             [
                 "",
-                "*Note: Running in Mock Mode (no LLM API key configured yet), so these are direct extracted sentences rather than AI-rewritten explanations. Add a free `GROQ_API_KEY` on Render to enable full conversational Llama 3.3 answers.*",
+                "*Note: Running in Mock Mode (no LLM API key configured yet), so these are direct extracted sentences rather than AI-rewritten explanations. Add a free `GEMINI_API_KEY` on Render to enable full conversational AI answers.*",
             ]
         )
 
@@ -370,6 +455,12 @@ def resolve_llm_provider(settings: Optional[Settings] = None) -> BaseLLMProvider
     """Instantiate the configured LLM provider or auto-select based on available keys."""
     cfg = settings or get_settings()
     mode = (cfg.llm_provider or "auto").strip().lower()
+
+    if mode == "gemini":
+        if not cfg.gemini_api_key:
+            logger.warning("LLM_PROVIDER=gemini requested without GEMINI_API_KEY; falling back to MockDevLLMProvider.")
+            return MockDevLLMProvider()
+        return GeminiLLMProvider(cfg.gemini_api_key, cfg.gemini_model, cfg.llm_temperature, cfg.llm_max_tokens)
 
     if mode == "groq":
         if not cfg.groq_api_key:
@@ -399,7 +490,9 @@ def resolve_llm_provider(settings: Optional[Settings] = None) -> BaseLLMProvider
     if mode == "mock":
         return MockDevLLMProvider()
 
-    # Auto-resolution priority: Groq -> OpenAI-Compatible -> HuggingFace -> Mock
+    # Auto-resolution priority: Gemini -> Groq -> OpenAI-Compatible -> HuggingFace -> Mock
+    if cfg.gemini_api_key:
+        return GeminiLLMProvider(cfg.gemini_api_key, cfg.gemini_model, cfg.llm_temperature, cfg.llm_max_tokens)
     if cfg.groq_api_key:
         return GroqLLMProvider(cfg.groq_api_key, cfg.groq_model, cfg.llm_temperature, cfg.llm_max_tokens)
     if cfg.openai_api_key:

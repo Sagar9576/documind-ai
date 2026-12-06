@@ -193,3 +193,15 @@ def test_lightweight_render_free_embedding_retrieval(tmp_path: Path):
     assert greet.grounded is True
     assert "doing great" in greet.answer.lower()
 
+
+def test_gemini_provider_resolution():
+    from app.core.config import Settings
+    from app.services.llm_provider import GeminiLLMProvider, resolve_llm_provider
+
+    cfg = Settings(llm_provider="auto", gemini_api_key="test-gemini-key", groq_api_key="")
+    provider = resolve_llm_provider(cfg)
+    assert isinstance(provider, GeminiLLMProvider)
+    assert provider.provider_name == "gemini"
+    assert provider.is_mock is False
+
+

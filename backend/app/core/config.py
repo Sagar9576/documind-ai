@@ -52,8 +52,11 @@ class Settings(BaseSettings):
     similarity_threshold: float = 0.25
 
     # LLM Provider Configuration
-    # Options: auto | groq | openai_compatible | huggingface | ollama | mock
+    # Options: auto | gemini | groq | openai_compatible | huggingface | ollama | mock
     llm_provider: str = "auto"
+
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
 
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
