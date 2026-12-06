@@ -130,3 +130,40 @@ def test_rag_retrieval_accuracy_citations_and_refusal(tmp_path: Path, shared_emb
     assert removed == res2.chunk_count
     remaining = store.get_user_chunk_count("user-alpha")
     assert remaining == res1.chunk_count
+
+
+def test_lightweight_render_free_embedding_retrieval(tmp_path: Path):
+    """Verify Render-Free lightweight 384-dim embeddings retrieve accurate citations."""
+    from app.services.embeddings import EmbeddingService
+
+    emb = EmbeddingService(provider="lightweight")
+    assert emb.provider_name == "lightweight"
+    store = UserFAISSVectorStore(base_dir=tmp_path / "vs_lite")
+    pipeline = RAGPipeline(
+        embedding_service=emb,
+        vector_store=store,
+        llm_provider=DeterministicGroundedLLM(),
+    )
+
+    pipeline.ingest_pdf(
+        file_path=SAMPLE_PDF_DIR / "enterprise_employee_handbook.pdf",
+        document_id="doc-hr",
+        user_id="u-free",
+        filename="enterprise_employee_handbook.pdf",
+    )
+    pipeline.ingest_pdf(
+        file_path=SAMPLE_PDF_DIR / "commercial_saas_msa_contract.pdf",
+        document_id="doc-msa",
+        user_id="u-free",
+        filename="commercial_saas_msa_contract.pdf",
+    )
+
+    ans = pipeline.answer_question(
+        user_id="u-free",
+        question="What is the Monthly Uptime Percentage SLA service credit?",
+        similarity_threshold=0.15,
+    )
+    assert ans.grounded is True
+    assert ans.retrieved_chunks[0].filename == "commercial_saas_msa_contract.pdf"
+    assert ans.retrieved_chunks[0].page_number == 2
+

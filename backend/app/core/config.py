@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     max_files_per_upload: int = 10
 
     # Embeddings & RAG Pipeline
+    # Options: auto | local | huggingface_api | lightweight
+    embedding_provider: str = "auto"
     embedding_model_name: str = "sentence-transformers/all-MiniLM-L6-v2"
     chunk_size: int = 800
     chunk_overlap: int = 150

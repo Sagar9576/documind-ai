@@ -32,7 +32,12 @@ def health_check(db: Session = Depends(get_db)):
         "version": settings.app_version,
         "environment": settings.app_env,
         "database": db_status,
-        "embedding_model": emb.model_name,
+        "embedding_provider": emb.provider_name,
+        "embedding_model": (
+            emb.model_name
+            if emb.provider_name != "lightweight"
+            else "lightweight-hashed-ngram-384"
+        ),
         "embedding_model_loaded": emb.is_loaded,
         "llm_provider": llm.provider_name,
         "llm_model": llm.model_name,
