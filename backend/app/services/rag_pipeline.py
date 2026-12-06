@@ -138,17 +138,50 @@ class RAGPipeline:
         return f"{previous_user_turns[-1]} {question}"
 
     @staticmethod
+    def _conversational_reply(question: str) -> Optional[str]:
+        """Handle friendly greetings and small talk naturally without failing document lookup."""
+        q = re.sub(r"[^\w\s']", "", question.strip().lower()).strip()
+        if not q or len(q.split()) > 8:
+            return None
+
+        if re.fullmatch(r"(hi|hello|hey|hii+|heyy+|good\s+(morning|afternoon|evening)|namaste)", q):
+            return (
+                "Hello! I'm doing great and ready to help. "
+                "Ask me anything about your uploaded PDFs and I'll explain it in simple, clear words with page references."
+            )
+
+        if re.search(r"\b(how\s+are\s+you|how\s+r\s+u|how's\s+it\s+going|are\s+you\s+good|u\s+good)\b", q):
+            return (
+                "Yes, I'm doing great—thanks for asking! "
+                "How can I help you with your uploaded documents today?"
+            )
+
+        if re.search(r"\b(thank\s*you|thanks|thx|appreciate\s+it)\b", q):
+            return "You're very welcome! Let me know if you have any more questions about your documents."
+
+        if re.search(r"\b(who\s+are\s+you|what\s+can\s+you\s+do|help\s+me)\b", q):
+            return (
+                "I'm DocuMind AI, your document assistant. Upload any PDF and ask questions in plain language—"
+                "I'll find the right passages and explain the answer in easy words with exact page numbers."
+            )
+
+        if re.fullmatch(r"(bye|goodbye|see\s+you|take\s+care)", q):
+            return "Goodbye! Feel free to come back anytime you want to explore your PDFs."
+
+        return None
+
+    @staticmethod
     def _is_overview_or_summary_query(question: str) -> bool:
         q = question.strip().lower()
         patterns = (
             r"\bsummar(y|ize|ise)\b",
             r"\boverview\b",
             r"\bkey\s+(points?|takeaways?|highlights?|topics?)\b",
-            r"\bmain\s+(points?|ideas?|topics?)\b",
-            r"\bwhat\s+is\s+(this|the)\s+(pdf|doc|document|file)\s+about\b",
-            r"\bexplain\s+(this|the)\s+(pdf|doc|document|file)\b",
-            r"\btell\s+me\s+about\s+(this|the)\s+(pdf|doc|document|file)\b",
-            r"\bdescribe\s+(this|the)\s+(pdf|doc|document|file)\b",
+            r"\bmain\s+(points?|ideas?|topics?|purpose|goal)\b",
+            r"\bwhat\s+is\s+(this|the)\s+(pdf|doc|document|file|project)(\s+work)?\s*(about)?\b",
+            r"\bexplain\s+(this|the)\s+(pdf|doc|document|file|project)\b",
+            r"\btell\s+me\s+about\s+(this|the)\s+(pdf|doc|document|file|project)\b",
+            r"\bdescribe\s+(this|the)\s+(pdf|doc|document|file|project)\b",
         )
         return any(re.search(p, q) for p in patterns)
 
@@ -163,6 +196,18 @@ class RAGPipeline:
     ) -> RAGAnswerResult:
         """Retrieve relevant user-owned passages and synthesize a cited, grounded answer."""
         llm = self._get_llm()
+
+        # Respond naturally to greetings / small talk (e.g. "hi", "how are you?")
+        small_talk = self._conversational_reply(question)
+        if small_talk is not None:
+            return RAGAnswerResult(
+                answer=small_talk,
+                retrieved_chunks=[],
+                grounded=True,
+                provider_used=llm.provider_name,
+                model_used=llm.model_name,
+                is_mock_mode=llm.is_mock,
+            )
 
         if self.vector_store.get_user_chunk_count(user_id) == 0:
             return RAGAnswerResult(

@@ -185,3 +185,11 @@ def test_lightweight_render_free_embedding_retrieval(tmp_path: Path):
     assert off_topic.grounded is False
     assert off_topic.retrieved_chunks == []
 
+    # Friendly chatbot greetings should respond warmly without failing document search
+    greet = pipeline.answer_question(
+        user_id="u-free",
+        question="how are you?",
+    )
+    assert greet.grounded is True
+    assert "doing great" in greet.answer.lower()
+
