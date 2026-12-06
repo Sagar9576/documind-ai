@@ -152,6 +152,7 @@ def chat_with_documents(
             if payload.similarity_threshold is not None
             else current_user.similarity_threshold
         ),
+        db=db,
     )
 
     citations = [

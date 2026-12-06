@@ -179,3 +179,37 @@ def test_error_handling_for_invalid_uploads_and_missing_resources(test_env):
     assert empty_chat.status_code == 200
     assert empty_chat.json()["grounded"] is False
     assert "upload at least one PDF" in empty_chat.json()["answer"]
+
+
+def test_faiss_auto_hydrates_from_sql_after_ephemeral_disk_wipe(test_env):
+    """Simulate Render Free /tmp wipe: deleting FAISS files on disk must auto-restore from SQL."""
+    import shutil
+
+    client = test_env["client"]
+    vector_store = test_env["vector_store"]
+    headers = _register_and_headers(client, "Persist User", "persist@example.com")
+
+    handbook_bytes = (SAMPLE_PDF_DIR / "enterprise_employee_handbook.pdf").read_bytes()
+    up = client.post(
+        "/api/documents/upload",
+        headers=headers,
+        files=[("files", ("enterprise_employee_handbook.pdf", handbook_bytes, "application/pdf"))],
+    )
+    assert up.status_code == 201
+
+    # Wipe the entire local FAISS directory to simulate container restart on Render Free
+    shutil.rmtree(vector_store.base_dir)
+    vector_store.base_dir.mkdir(parents=True, exist_ok=True)
+
+    # Chat should automatically hydrate FAISS vectors from SQL and answer with citations!
+    chat = client.post(
+        "/api/chat",
+        headers=headers,
+        json={"question": "What is the home office setup stipend?"},
+    )
+    assert chat.status_code == 200
+    data = chat.json()
+    assert data["grounded"] is True
+    assert len(data["citations"]) >= 1
+    assert data["citations"][0]["filename"] == "enterprise_employee_handbook.pdf"
+

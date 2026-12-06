@@ -1,12 +1,17 @@
 """End-to-end RAG orchestration service: ingestion, retrieval, grounding, and answering."""
 
 from dataclasses import dataclass
+import json
 import logging
 from pathlib import Path
 import re
 from typing import Dict, List, Optional, Sequence
 
+import numpy as np
+from sqlalchemy.orm import Session
+
 from app.core.config import Settings, get_settings
+from app.models.db_models import DocumentChunkRecord
 from app.services.embeddings import EmbeddingService, get_embedding_service
 from app.services.llm_provider import (
     BaseLLMProvider,
@@ -14,7 +19,7 @@ from app.services.llm_provider import (
     MockDevLLMProvider,
     resolve_llm_provider,
 )
-from app.services.pdf_processor import chunk_pages, extract_pages_from_pdf
+from app.services.pdf_processor import DocumentChunk, chunk_pages, extract_pages_from_pdf
 from app.services.vector_store import (
     RetrievedChunk,
     UserFAISSVectorStore,
@@ -79,8 +84,9 @@ class RAGPipeline:
         filename: str,
         chunk_size: Optional[int] = None,
         chunk_overlap: Optional[int] = None,
+        db: Optional[Session] = None,
     ) -> IngestionResult:
-        """Run: PDF -> PyMuPDF Extraction -> Cleaning -> Chunking -> Embeddings -> User FAISS."""
+        """Run: PDF -> PyMuPDF Extraction -> Cleaning -> Chunking -> Embeddings -> User FAISS (+ SQL backup)."""
         effective_chunk_size = chunk_size or self.settings.chunk_size
         effective_overlap = (
             chunk_overlap if chunk_overlap is not None else self.settings.chunk_overlap
@@ -105,7 +111,61 @@ class RAGPipeline:
             chunks=chunks,
             embeddings=vectors,
         )
+
+        # Persist chunks & vectors in SQL so ephemeral hosts (like Render Free) can
+        # seamlessly restore the user's FAISS index after container restarts.
+        if db is not None:
+            records = [
+                DocumentChunkRecord(
+                    chunk_id=chunk.chunk_id,
+                    document_id=chunk.document_id,
+                    user_id=chunk.user_id,
+                    filename=chunk.filename,
+                    page_number=chunk.page_number,
+                    chunk_index=chunk.chunk_index,
+                    text=chunk.text,
+                    embedding_json=json.dumps(vectors[i].tolist()),
+                )
+                for i, chunk in enumerate(chunks)
+            ]
+            db.add_all(records)
+            db.commit()
+
         return IngestionResult(page_count=total_pages, chunk_count=added)
+
+    def _hydrate_user_vectors_from_db(self, user_id: str, db: Optional[Session]) -> int:
+        """Rebuild a user's local FAISS index from SQL chunk records if ephemeral disk was wiped."""
+        if db is None:
+            return 0
+        rows = (
+            db.query(DocumentChunkRecord)
+            .filter(DocumentChunkRecord.user_id == user_id)
+            .order_by(DocumentChunkRecord.created_at.asc(), DocumentChunkRecord.chunk_index.asc())
+            .all()
+        )
+        if not rows:
+            return 0
+
+        chunks: List[DocumentChunk] = []
+        vectors: List[List[float]] = []
+        for r in rows:
+            chunks.append(
+                DocumentChunk(
+                    chunk_id=r.chunk_id,
+                    document_id=r.document_id,
+                    user_id=r.user_id,
+                    filename=r.filename,
+                    page_number=r.page_number,
+                    text=r.text,
+                    chunk_index=r.chunk_index,
+                )
+            )
+            vectors.append(json.loads(r.embedding_json))
+
+        arr = np.asarray(vectors, dtype=np.float32)
+        restored = self.vector_store.add_chunks(user_id=user_id, chunks=chunks, embeddings=arr)
+        logger.info("Hydrated %d FAISS chunks from SQL for user %s", restored, user_id)
+        return restored
 
     def delete_document_vectors(self, user_id: str, document_id: str) -> int:
         """Delete all vectors belonging to a user's document."""
@@ -193,6 +253,7 @@ class RAGPipeline:
         document_ids: Optional[Sequence[str]] = None,
         top_k: Optional[int] = None,
         similarity_threshold: Optional[float] = None,
+        db: Optional[Session] = None,
     ) -> RAGAnswerResult:
         """Retrieve relevant user-owned passages and synthesize a cited, grounded answer."""
         llm = self._get_llm()
@@ -208,6 +269,9 @@ class RAGPipeline:
                 model_used=llm.model_name,
                 is_mock_mode=llm.is_mock,
             )
+
+        if self.vector_store.get_user_chunk_count(user_id) == 0:
+            self._hydrate_user_vectors_from_db(user_id=user_id, db=db)
 
         if self.vector_store.get_user_chunk_count(user_id) == 0:
             return RAGAnswerResult(

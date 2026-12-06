@@ -106,6 +106,7 @@ async def upload_documents(
                 filename=orig_name,
                 chunk_size=current_user.chunk_size,
                 chunk_overlap=current_user.chunk_overlap,
+                db=db,
             )
             doc_record.page_count = result.page_count
             doc_record.chunk_count = result.chunk_count

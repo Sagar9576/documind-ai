@@ -13,7 +13,18 @@ class Base(DeclarativeBase):
     pass
 
 
+def _normalize_database_url(url: str) -> str:
+    """Normalize postgres:// or postgresql:// URLs for SQLAlchemy 2 + psycopg2."""
+    cleaned = (url or "").strip()
+    if cleaned.startswith("postgres://"):
+        return cleaned.replace("postgres://", "postgresql+psycopg2://", 1)
+    if cleaned.startswith("postgresql://") and "+psycopg2" not in cleaned:
+        return cleaned.replace("postgresql://", "postgresql+psycopg2://", 1)
+    return cleaned
+
+
 def _build_engine(database_url: str):
+    database_url = _normalize_database_url(database_url)
     connect_args = {}
     if database_url.startswith("sqlite"):
         connect_args = {"check_same_thread": False}

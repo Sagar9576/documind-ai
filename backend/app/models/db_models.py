@@ -72,6 +72,43 @@ class Document(Base):
     created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
 
     owner = relationship("User", back_populates="documents")
+    chunks = relationship(
+        "DocumentChunkRecord",
+        back_populates="document",
+        cascade="all, delete-orphan",
+    )
+
+
+class DocumentChunkRecord(Base):
+    """Persists chunk text, metadata, and embedding vectors in SQL (SQLite/PostgreSQL).
+
+    Allows automatic FAISS index hydration after ephemeral container restarts (e.g. Render Free),
+    ensuring uploaded PDFs remain searchable even when /tmp disk is reset.
+    """
+
+    __tablename__ = "document_chunks"
+
+    chunk_id = Column(String(96), primary_key=True)
+    document_id = Column(
+        String(36),
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    user_id = Column(
+        String(36),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    filename = Column(String(255), nullable=False)
+    page_number = Column(Integer, nullable=False)
+    chunk_index = Column(Integer, nullable=False, default=0)
+    text = Column(Text, nullable=False)
+    embedding_json = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), default=_utc_now, nullable=False)
+
+    document = relationship("Document", back_populates="chunks")
 
 
 class ChatSession(Base):
