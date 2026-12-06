@@ -87,16 +87,65 @@ def build_rag_messages(
 
 
 class GeminiLLMProvider(BaseLLMProvider):
-    """Google Gemini API provider using native REST generateContent (zero extra deps)."""
+    """Google Gemini API provider using native REST generateContent with auto model discovery."""
 
     provider_name = "gemini"
     is_mock = False
+    _discovered_model: Optional[str] = None
 
     def __init__(self, api_key: str, model: str, temperature: float, max_tokens: int) -> None:
-        self.api_key = api_key
-        self.model_name = model or "gemini-2.5-flash"
+        self.api_key = api_key.strip()
+        self.model_name = (model or "gemini-2.5-flash").strip()
         self.temperature = temperature
         self.max_tokens = max_tokens
+
+    def _discover_available_models(self) -> List[str]:
+        """Query Gemini ListModels API to find live generateContent-capable models for this key."""
+        url = "https://generativelanguage.googleapis.com/v1beta/models"
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                resp = client.get(
+                    url,
+                    headers={"x-goog-api-key": self.api_key},
+                    params={"pageSize": 100},
+                )
+                resp.raise_for_status()
+                models = resp.json().get("models") or []
+        except Exception as exc:
+            logger.warning("Gemini model discovery failed: %s", exc)
+            return []
+
+        eligible: List[str] = []
+        for item in models:
+            methods = item.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            name = (item.get("name") or "").replace("models/", "").strip()
+            if not name or not name.startswith("gemini"):
+                continue
+            # Skip specialized audio/image/embedding/tts/robotics models
+            if any(
+                skip in name.lower()
+                for skip in ("embedding", "imagen", "veo", "tts", "audio", "robotics", "computer-use")
+            ):
+                continue
+            eligible.append(name)
+
+        # Prefer fast flash text models first
+        def _rank(m: str) -> tuple[int, str]:
+            ml = m.lower()
+            if "flash-lite" in ml:
+                return (1, m)
+            if "flash" in ml and "preview" not in ml and "exp" not in ml:
+                return (0, m)
+            if "flash" in ml:
+                return (2, m)
+            if "pro" in ml:
+                return (3, m)
+            return (4, m)
+
+        eligible.sort(key=_rank)
+        return eligible
 
     def _call_model(
         self,
@@ -125,15 +174,19 @@ class GeminiLLMProvider(BaseLLMProvider):
                 },
                 json=payload,
             )
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                detail = resp.text[:260].replace("\n", " ")
+                raise LLMProviderError(
+                    f"HTTP {resp.status_code} on {model_id}: {detail}"
+                )
             data = resp.json()
             candidates = data.get("candidates") or []
             if not candidates:
-                raise LLMProviderError("Gemini returned no response candidates.")
+                raise LLMProviderError(f"Gemini ({model_id}) returned no response candidates.")
             parts = candidates[0].get("content", {}).get("parts") or []
             text = "".join(p.get("text", "") for p in parts).strip()
             if not text:
-                raise LLMProviderError("Gemini returned an empty answer.")
+                raise LLMProviderError(f"Gemini ({model_id}) returned an empty answer.")
             return text
 
     def generate_answer(
@@ -149,15 +202,23 @@ class GeminiLLMProvider(BaseLLMProvider):
             gemini_role = "model" if m["role"] == "assistant" else "user"
             contents.append({"role": gemini_role, "parts": [{"text": m["content"]}]})
 
-        models_to_try = [self.model_name]
-        for fallback_model in ("gemini-2.5-flash", "gemini-2.0-flash"):
-            if fallback_model not in models_to_try:
-                models_to_try.append(fallback_model)
+        models_to_try: List[str] = []
+        if GeminiLLMProvider._discovered_model:
+            models_to_try.append(GeminiLLMProvider._discovered_model)
+        for candidate in (
+            self.model_name,
+            "gemini-2.5-flash",
+            "gemini-2.5-flash-lite",
+            "gemini-flash-latest",
+        ):
+            if candidate and candidate not in models_to_try:
+                models_to_try.append(candidate)
 
-        last_exc: Optional[Exception] = None
+        errors: List[str] = []
         for model_id in models_to_try:
             try:
                 text = self._call_model(model_id, system_instruction, contents)
+                GeminiLLMProvider._discovered_model = model_id
                 return LLMGenerationResult(
                     answer=text,
                     provider=self.provider_name,
@@ -165,10 +226,28 @@ class GeminiLLMProvider(BaseLLMProvider):
                     is_mock=False,
                 )
             except Exception as exc:
-                last_exc = exc
+                errors.append(str(exc))
                 logger.warning("Gemini model '%s' failed: %s", model_id, exc)
 
-        raise LLMProviderError(f"Google Gemini API error: {last_exc}") from last_exc
+        # Auto-discover live models available for this exact API key
+        for discovered in self._discover_available_models()[:5]:
+            if discovered in models_to_try:
+                continue
+            try:
+                text = self._call_model(discovered, system_instruction, contents)
+                GeminiLLMProvider._discovered_model = discovered
+                return LLMGenerationResult(
+                    answer=text,
+                    provider=self.provider_name,
+                    model=discovered,
+                    is_mock=False,
+                )
+            except Exception as exc:
+                errors.append(str(exc))
+                logger.warning("Discovered Gemini model '%s' failed: %s", discovered, exc)
+
+        summary_err = errors[0] if errors else "No compatible Gemini models available."
+        raise LLMProviderError(f"Google Gemini API error: {summary_err}")
 
 
 class GroqLLMProvider(BaseLLMProvider):
