@@ -257,14 +257,79 @@ class OllamaLLMProvider(BaseLLMProvider):
 class MockDevLLMProvider(BaseLLMProvider):
     """Transparent development fallback when no external LLM API key is configured.
 
-    NEVER pretends to be a live LLM. Clearly discloses Mock Development Mode and
-    presents the genuine vector-retrieved passages and citations produced by the
-    real Sentence-Transformers + FAISS retrieval pipeline.
+    NEVER pretends to be a live LLM. Clearly discloses Mock Mode while presenting
+    clean, readable, sentence-level extractive answers directly from the retrieved
+    FAISS passages with inline page citations.
     """
 
     provider_name = "mock"
     model_name = "extractive-dev-mock"
     is_mock = True
+
+    @staticmethod
+    def _extract_best_sentences(
+        question: str,
+        context_chunks: List[RetrievedChunk],
+        max_sentences: int = 4,
+    ) -> List[tuple[str, str, int]]:
+        import re
+
+        stopwords = {
+            "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+            "for", "from", "has", "have", "how", "i", "in", "is", "it", "me", "my",
+            "of", "on", "or", "please", "tell", "that", "the", "their", "this", "to",
+            "was", "what", "when", "where", "which", "who", "why", "with", "you",
+            "your", "about", "document", "pdf", "file", "explain", "define",
+        }
+        q_tokens = [
+            t for t in re.findall(r"[a-z0-9]+", question.lower())
+            if len(t) >= 3 and t not in stopwords
+        ]
+        is_definition_q = bool(re.search(r"\b(what\s+is|what\s+are|define|meaning\s+of|explain)\b", question.lower()))
+
+        candidates: List[tuple[float, int, str, str, int]] = []
+        seen = set()
+        order = 0
+
+        for chunk_rank, chunk in enumerate(context_chunks[:4]):
+            # Clean running headers like "Page 1 of 6" and collapse whitespace
+            cleaned = re.sub(r"\bPage\s+\d+\s+of\s+\d+\b", "", chunk.text, flags=re.IGNORECASE)
+            cleaned = re.sub(r"\s+", " ", cleaned).strip()
+            # Split into clean complete sentences
+            raw_sents = re.split(r"(?<=[.!?])\s+", cleaned)
+
+            for sent in raw_sents:
+                sent = sent.strip()
+                # Strip leading title/banner prefix before a numbered heading or real sentence
+                sent = re.sub(
+                    r"^.*?(\d+\.\s+[A-Z][A-Za-z0-9\s\-&]{2,55}\s+)(?=[A-Z][a-z])",
+                    "",
+                    sent,
+                ).strip()
+                # Skip fragments, headers, or overly short lines
+                if len(sent) < 35 or not re.search(r"[.!?]$", sent):
+                    continue
+                norm_key = sent.lower()[:80]
+                if norm_key in seen:
+                    continue
+                seen.add(norm_key)
+
+                s_low = sent.lower()
+                term_hits = sum(1 for t in q_tokens if t in s_low)
+                score = (chunk.similarity_score * 2.0) + (term_hits * 1.4) - (chunk_rank * 0.15)
+                if is_definition_q and re.search(
+                    r"\b(is\s+a|is\s+an|is\s+the|are\s+|refers\s+to|means|measures|consists\s+of)\b",
+                    s_low,
+                ):
+                    score += 1.5
+                candidates.append((score, order, sent, chunk.filename, chunk.page_number))
+                order += 1
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        picked = candidates[:max_sentences]
+        # Re-order picked sentences naturally by document order for smooth reading
+        picked.sort(key=lambda x: x[1])
+        return [(s, fn, pg) for _, _, s, fn, pg in picked]
 
     def generate_answer(
         self,
@@ -272,26 +337,26 @@ class MockDevLLMProvider(BaseLLMProvider):
         context_chunks: List[RetrievedChunk],
         conversation_history: Optional[List[Dict[str, str]]] = None,
     ) -> LLMGenerationResult:
-        top_chunks = context_chunks[:3]
-        lines = [
-            "**[Development Mock Mode — No LLM API Key Configured]**",
-            "",
-            "Vector retrieval succeeded using real local embeddings and FAISS search, "
-            "but natural-language synthesis is running in **Mock Mode**. "
-            "To enable live AI synthesis, add `GROQ_API_KEY`, `OPENAI_API_KEY`, or "
-            "`HUGGINGFACE_API_KEY` to your backend `.env` file.",
-            "",
-            f"**Top retrieved passages matching your question** (*\"{question}\"*):",
-        ]
-        for idx, chunk in enumerate(top_chunks, start=1):
-            snippet = chunk.text.replace("\n", " ").strip()
-            if len(snippet) > 360:
-                snippet = snippet[:357].rsplit(" ", 1)[0] + "..."
-            lines.append(
-                f"\n{idx}. **[{chunk.filename}, p. {chunk.page_number}]** "
-                f"(similarity: {chunk.similarity_score:.2f}):\n"
-                f"> {snippet}"
-            )
+        picked = self._extract_best_sentences(question, context_chunks, max_sentences=4)
+
+        lines: List[str] = ["Here is what your uploaded document says in simple, direct points:", ""]
+
+        if picked:
+            for sent, filename, page_num in picked:
+                lines.append(f"- {sent} **[{filename}, p. {page_num}]**")
+        else:
+            top = context_chunks[0]
+            snippet = " ".join(top.text.split())
+            if len(snippet) > 420:
+                snippet = snippet[:417].rsplit(" ", 1)[0] + "."
+            lines.append(f"- {snippet} **[{top.filename}, p. {top.page_number}]**")
+
+        lines.extend(
+            [
+                "",
+                "*Note: Running in Mock Mode (no LLM API key configured yet), so these are direct extracted sentences rather than AI-rewritten explanations. Add a free `GROQ_API_KEY` on Render to enable full conversational Llama 3.3 answers.*",
+            ]
+        )
 
         return LLMGenerationResult(
             answer="\n".join(lines),
