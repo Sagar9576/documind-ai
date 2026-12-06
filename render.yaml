@@ -1,0 +1,33 @@
+# Render Blueprint for DocuMind AI Backend with Persistent Disk for SQLite + FAISS
+services:
+  - type: web
+    name: documind-ai-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    disk:
+      name: documind-persistent-data
+      mountPath: /var/data/documind
+      sizeGB: 5
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        value: sqlite:////var/data/documind/documind.db
+      - key: DATA_DIR
+        value: /var/data/documind
+      - key: UPLOAD_DIR
+        value: /var/data/documind/uploads
+      - key: VECTOR_STORE_DIR
+        value: /var/data/documind/vector_stores
+      - key: LLM_PROVIDER
+        value: auto
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        value: https://your-documind-app.vercel.app
