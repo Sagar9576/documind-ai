@@ -213,6 +213,113 @@ class UserFAISSVectorStore:
             _, metadata = self._load_user_store(user_id)
             return len(metadata)
 
+    def get_representative_chunks(
+        self,
+        user_id: str,
+        top_k: int = 5,
+        document_ids: Optional[Sequence[str]] = None,
+    ) -> List[RetrievedChunk]:
+        """Return evenly sampled leading chunks for broad document summary/overview queries."""
+        allowed_docs = set(document_ids) if document_ids else None
+        with self._get_lock(user_id):
+            _, metadata = self._load_user_store(user_id)
+            if not metadata:
+                return []
+
+            filtered = [
+                item
+                for item in metadata
+                if item.get("user_id") == user_id
+                and (allowed_docs is None or item.get("document_id") in allowed_docs)
+            ]
+            if not filtered:
+                return []
+
+            if len(filtered) <= top_k:
+                selected = filtered
+            else:
+                # Sample evenly across the document(s) so opening & middle/end sections are represented
+                step = len(filtered) / float(top_k)
+                selected = [filtered[int(i * step)] for i in range(top_k)]
+
+            return [
+                RetrievedChunk(
+                    chunk_id=item["chunk_id"],
+                    document_id=item["document_id"],
+                    user_id=item["user_id"],
+                    filename=item["filename"],
+                    page_number=int(item["page_number"]),
+                    text=item["text"],
+                    similarity_score=0.75,
+                )
+                for item in selected
+            ]
+
+    def keyword_fallback_search(
+        self,
+        user_id: str,
+        query_text: str,
+        top_k: int = 5,
+        document_ids: Optional[Sequence[str]] = None,
+    ) -> List[RetrievedChunk]:
+        """Fast lexical token-overlap search used alongside FAISS for high recall on short queries."""
+        import re
+
+        stopwords = {
+            "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "does",
+            "for", "from", "has", "have", "how", "i", "in", "is", "it", "me", "my",
+            "of", "on", "or", "please", "tell", "that", "the", "their", "this", "to",
+            "was", "what", "when", "where", "which", "who", "why", "with", "you",
+            "your", "about", "document", "pdf", "file",
+        }
+        q_tokens = [
+            t for t in re.findall(r"[a-z0-9]+", query_text.lower())
+            if len(t) >= 3 and t not in stopwords
+        ]
+        if not q_tokens:
+            return []
+
+        allowed_docs = set(document_ids) if document_ids else None
+        q_stems = {t[:5] if len(t) >= 5 else t for t in q_tokens}
+
+        with self._get_lock(user_id):
+            _, metadata = self._load_user_store(user_id)
+            if not metadata:
+                return []
+
+            scored: List[tuple[float, Dict]] = []
+            for item in metadata:
+                if item.get("user_id") != user_id:
+                    continue
+                if allowed_docs is not None and item.get("document_id") not in allowed_docs:
+                    continue
+
+                doc_tokens = set(re.findall(r"[a-z0-9]+", item["text"].lower()))
+                doc_stems = {t[:5] if len(t) >= 5 else t for t in doc_tokens if len(t) >= 3}
+
+                exact_hits = sum(1 for t in q_tokens if t in doc_tokens)
+                stem_hits = sum(1 for s in q_stems if s in doc_stems)
+                if exact_hits == 0 and stem_hits == 0:
+                    continue
+
+                coverage = (exact_hits * 1.0 + stem_hits * 0.5) / (len(q_tokens) * 1.5)
+                score = min(0.85, round(0.18 + coverage * 0.62, 4))
+                scored.append((score, item))
+
+            scored.sort(key=lambda pair: pair[0], reverse=True)
+            return [
+                RetrievedChunk(
+                    chunk_id=item["chunk_id"],
+                    document_id=item["document_id"],
+                    user_id=item["user_id"],
+                    filename=item["filename"],
+                    page_number=int(item["page_number"]),
+                    text=item["text"],
+                    similarity_score=score,
+                )
+                for score, item in scored[:top_k]
+            ]
+
 
 _vector_store_instance: Optional[UserFAISSVectorStore] = None
 _vs_lock = threading.Lock()

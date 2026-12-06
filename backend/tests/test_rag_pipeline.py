@@ -161,9 +161,27 @@ def test_lightweight_render_free_embedding_retrieval(tmp_path: Path):
     ans = pipeline.answer_question(
         user_id="u-free",
         question="What is the Monthly Uptime Percentage SLA service credit?",
-        similarity_threshold=0.15,
+        similarity_threshold=0.25,
     )
     assert ans.grounded is True
     assert ans.retrieved_chunks[0].filename == "commercial_saas_msa_contract.pdf"
     assert ans.retrieved_chunks[0].page_number == 2
+
+    # Summary / overview queries should retrieve representative chunks rather than failing
+    summary_ans = pipeline.answer_question(
+        user_id="u-free",
+        question="Summarize this document",
+        similarity_threshold=0.25,
+    )
+    assert summary_ans.grounded is True
+    assert len(summary_ans.retrieved_chunks) >= 2
+
+    # Completely off-topic question should still be refused cleanly
+    off_topic = pipeline.answer_question(
+        user_id="u-free",
+        question="Recipe for chocolate volcano cake with strawberries",
+        similarity_threshold=0.25,
+    )
+    assert off_topic.grounded is False
+    assert off_topic.retrieved_chunks == []
 

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import logging
 from pathlib import Path
+import re
 from typing import Dict, List, Optional, Sequence
 
 from app.core.config import Settings, get_settings
@@ -136,6 +137,21 @@ class RAGPipeline:
 
         return f"{previous_user_turns[-1]} {question}"
 
+    @staticmethod
+    def _is_overview_or_summary_query(question: str) -> bool:
+        q = question.strip().lower()
+        patterns = (
+            r"\bsummar(y|ize|ise)\b",
+            r"\boverview\b",
+            r"\bkey\s+(points?|takeaways?|highlights?|topics?)\b",
+            r"\bmain\s+(points?|ideas?|topics?)\b",
+            r"\bwhat\s+is\s+(this|the)\s+(pdf|doc|document|file)\s+about\b",
+            r"\bexplain\s+(this|the)\s+(pdf|doc|document|file)\b",
+            r"\btell\s+me\s+about\s+(this|the)\s+(pdf|doc|document|file)\b",
+            r"\bdescribe\s+(this|the)\s+(pdf|doc|document|file)\b",
+        )
+        return any(re.search(p, q) for p in patterns)
+
     def answer_question(
         self,
         user_id: str,
@@ -159,22 +175,49 @@ class RAGPipeline:
             )
 
         effective_top_k = top_k or self.settings.top_k_results
-        effective_threshold = (
+        raw_threshold = (
             similarity_threshold
             if similarity_threshold is not None
             else self.settings.similarity_threshold
         )
 
-        retrieval_query = self._build_retrieval_query(question, conversation_history)
-        query_vector = self.embeddings.embed_query(retrieval_query)
+        # Lightweight hashed embeddings naturally produce smaller raw cosine values
+        # than dense transformer embeddings; calibrate threshold so real matches aren't dropped.
+        if getattr(self.embeddings, "provider_name", "local") == "lightweight":
+            effective_threshold = min(raw_threshold, 0.16)
+        else:
+            effective_threshold = raw_threshold
 
-        retrieved = self.vector_store.search(
-            user_id=user_id,
-            query_embedding=query_vector,
-            top_k=effective_top_k,
-            similarity_threshold=effective_threshold,
-            document_ids=document_ids,
-        )
+        retrieval_query = self._build_retrieval_query(question, conversation_history)
+
+        if self._is_overview_or_summary_query(question):
+            retrieved = self.vector_store.get_representative_chunks(
+                user_id=user_id,
+                top_k=effective_top_k,
+                document_ids=document_ids,
+            )
+        else:
+            query_vector = self.embeddings.embed_query(retrieval_query)
+            retrieved = self.vector_store.search(
+                user_id=user_id,
+                query_embedding=query_vector,
+                top_k=effective_top_k,
+                similarity_threshold=effective_threshold,
+                document_ids=document_ids,
+            )
+
+            # Hybrid lexical rescue when vector threshold filters out valid exact-keyword matches
+            # (only active for lightweight mode or moderate thresholds <= 0.35 so strict anti-hallucination thresholds stay strict)
+            if not retrieved and (
+                getattr(self.embeddings, "provider_name", "local") == "lightweight"
+                or raw_threshold <= 0.35
+            ):
+                retrieved = self.vector_store.keyword_fallback_search(
+                    user_id=user_id,
+                    query_text=retrieval_query,
+                    top_k=effective_top_k,
+                    document_ids=document_ids,
+                )
 
         # Anti-hallucination guardrail: refuse gracefully if no passages clear threshold
         if not retrieved:

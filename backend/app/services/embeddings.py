@@ -16,6 +16,17 @@ logger = logging.getLogger(__name__)
 
 LIGHTWEIGHT_DIM = 384
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "by", "can",
+    "could", "did", "do", "does", "for", "from", "had", "has", "have", "he",
+    "her", "here", "him", "his", "how", "i", "if", "in", "into", "is", "it",
+    "its", "me", "my", "no", "not", "of", "on", "or", "our", "please", "she",
+    "should", "so", "some", "tell", "than", "that", "the", "their", "them",
+    "then", "there", "these", "they", "this", "those", "to", "us", "was",
+    "we", "were", "what", "when", "where", "which", "who", "whom", "why",
+    "will", "with", "would", "you", "your", "about", "document", "documents",
+    "pdf", "file", "files", "page", "pages", "text", "info", "information",
+})
 
 
 def _has_sentence_transformers() -> bool:
@@ -27,32 +38,35 @@ def _has_sentence_transformers() -> bool:
 
 
 def _lightweight_embed_texts(texts: List[str], dim: int = LIGHTWEIGHT_DIM) -> np.ndarray:
-    """Fast, ~0 MB RAM deterministic word+trigram hashed embeddings (L2-normalized).
+    """Fast, ~0 MB RAM deterministic stopword-filtered word+trigram hashed embeddings.
 
     Used ONLY when neither local SentenceTransformer nor HUGGINGFACE_API_KEY is available
-    (e.g., Render Free 512 MB RAM without an HF token). Preserves strong lexical + subword
-    cosine similarity in FAISS IndexFlatIP.
+    (e.g., Render Free 512 MB RAM without an HF token). Focuses on content words and
+    subword n-grams so cosine similarity in FAISS IndexFlatIP accurately ranks relevant chunks.
     """
     if not texts:
         return np.empty((0, dim), dtype=np.float32)
 
     matrix = np.zeros((len(texts), dim), dtype=np.float32)
     for row_idx, text in enumerate(texts):
-        tokens = _TOKEN_RE.findall((text or "").lower())
+        raw_tokens = _TOKEN_RE.findall((text or "").lower())
+        tokens = [t for t in raw_tokens if len(t) >= 2 and t not in _STOPWORDS]
+        if not tokens:
+            tokens = [t for t in raw_tokens if len(t) >= 2]
         if not tokens:
             continue
+
         features: List[tuple[str, float]] = []
         for tok in tokens:
-            if len(tok) < 2:
-                continue
-            # Word feature (higher weight) + character 4-gram subwords for morphological recall
-            features.append((f"w:{tok}", 2.0))
+            # Exact word + light stem prefix (first 5 chars) + char 4-grams
+            features.append((f"w:{tok}", 2.5))
+            if len(tok) >= 5:
+                features.append((f"s:{tok[:5]}", 1.2))
             if len(tok) >= 4:
                 for i in range(len(tok) - 3):
-                    features.append((f"c:{tok[i:i+4]}", 0.6))
-        # Word bigrams for phrase specificity
+                    features.append((f"c:{tok[i:i+4]}", 0.45))
         for i in range(len(tokens) - 1):
-            features.append((f"b:{tokens[i]}_{tokens[i+1]}", 1.25))
+            features.append((f"b:{tokens[i]}_{tokens[i+1]}", 1.2))
 
         vec = matrix[row_idx]
         for feat, weight in features:
