@@ -95,12 +95,14 @@ class GeminiLLMProvider(BaseLLMProvider):
 
     def __init__(self, api_key: str, model: str, temperature: float, max_tokens: int) -> None:
         self.api_key = api_key.strip()
-        self.model_name = (model or "gemini-2.5-flash").strip()
+        self.model_name = (model or "gemini-3.5-flash-lite").strip()
         self.temperature = temperature
         self.max_tokens = max_tokens
 
     def _discover_available_models(self) -> List[str]:
         """Query Gemini ListModels API to find live generateContent-capable models for this key."""
+        import re
+
         url = "https://generativelanguage.googleapis.com/v1beta/models"
         try:
             with httpx.Client(timeout=20.0) as client:
@@ -131,18 +133,22 @@ class GeminiLLMProvider(BaseLLMProvider):
                 continue
             eligible.append(name)
 
-        # Prefer fast flash text models first
-        def _rank(m: str) -> tuple[int, str]:
+        # Prefer NEWEST flash models first (higher version number first!)
+        def _rank(m: str) -> tuple[float, int, str]:
             ml = m.lower()
+            ver_match = re.search(r"gemini-(\d+(?:\.\d+)?)", ml)
+            version = float(ver_match.group(1)) if ver_match else 0.0
             if "flash-lite" in ml:
-                return (1, m)
-            if "flash" in ml and "preview" not in ml and "exp" not in ml:
-                return (0, m)
-            if "flash" in ml:
-                return (2, m)
-            if "pro" in ml:
-                return (3, m)
-            return (4, m)
+                tier = 0
+            elif "flash" in ml and "preview" not in ml and "exp" not in ml:
+                tier = 1
+            elif "flash" in ml:
+                tier = 2
+            elif "pro" in ml:
+                tier = 3
+            else:
+                tier = 4
+            return (-version, tier, m)
 
         eligible.sort(key=_rank)
         return eligible
@@ -207,9 +213,10 @@ class GeminiLLMProvider(BaseLLMProvider):
             models_to_try.append(GeminiLLMProvider._discovered_model)
         for candidate in (
             self.model_name,
-            "gemini-2.5-flash",
-            "gemini-2.5-flash-lite",
+            "gemini-3.5-flash-lite",
+            "gemini-3.5-flash",
             "gemini-flash-latest",
+            "gemini-2.5-flash",
         ):
             if candidate and candidate not in models_to_try:
                 models_to_try.append(candidate)
@@ -229,8 +236,8 @@ class GeminiLLMProvider(BaseLLMProvider):
                 errors.append(str(exc))
                 logger.warning("Gemini model '%s' failed: %s", model_id, exc)
 
-        # Auto-discover live models available for this exact API key
-        for discovered in self._discover_available_models()[:5]:
+        # Auto-discover live models available for this exact API key (newest versions first)
+        for discovered in self._discover_available_models()[:10]:
             if discovered in models_to_try:
                 continue
             try:
